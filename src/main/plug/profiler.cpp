@@ -1,6 +1,6 @@
 /*
- * Copyright (C) 2023 Linux Studio Plugins Project <https://lsp-plug.in/>
- *           (C) 2023 Vladimir Sadovnikov <sadko4u@gmail.com>
+ * Copyright (C) 2026 Linux Studio Plugins Project <https://lsp-plug.in/>
+ *           (C) 2026 Vladimir Sadovnikov <sadko4u@gmail.com>
  *
  * This file is part of lsp-plugins-profiler
  * Created on: 3 авг. 2021 г.
@@ -426,7 +426,7 @@ namespace lsp
 
             for (size_t ch = 0; ch < nChannels; ++ch)
             {
-                channel_t *c = &vChannels[ch];
+                channel_t * const c =    &vChannels[ch];
 
                 c->pRTScreen->set_value(c->sPostProc.fReverbTime);
                 c->pRScreen->set_value(c->sPostProc.fCorrCoeff);
@@ -437,12 +437,12 @@ namespace lsp
             // Do the plots
             for (size_t ch = 0; ch < nChannels; ++ch)
             {
-                channel_t *c = &vChannels[ch];
+                channel_t * const c     = &vChannels[ch];
                 size_t irQuery = (nIROffset > 0) ? c->sPostProc.nReverbTime : c->sPostProc.nReverbTime + size_t(-nIROffset);
 
                 sSyncChirpProcessor.get_convolution_result_plottable_samples(ch, vDisplayOrdinate, nIROffset, irQuery , meta::profiler_metadata::RESULT_MESH_SIZE, true);
 
-                plug::mesh_t *mesh = c->pResultMesh->buffer<plug::mesh_t>();
+                plug::mesh_t * const mesh   = c->pResultMesh->buffer<plug::mesh_t>();
                 if (mesh != NULL)
                 {
                     if (!mesh->isEmpty())
@@ -778,18 +778,30 @@ namespace lsp
 
                 case PREPROCESSING:
                 {
-                    // Check task state. If needed (first time we get here after state transition) submit the
-                    // task.
-                    if (pPreProcessor->idle())
-                        pExecutor->submit(pPreProcessor);
-                    else if (pPreProcessor->completed()) // Advance machine status only if when (and if) the pre processing task is completed
-                    {
-                        nState = (pPreProcessor->successful()) ? WAIT : IDLE;
-                        if (nState == WAIT)
-                            update_pre_processing_info();
+                    size_t changes;
 
-                        pPreProcessor->reset();
-                    }
+                    do
+                    {
+                        changes         = 0;
+                        // Check task state. If needed (first time we get here after state transition) submit the
+                        // task.
+                        if (pPreProcessor->idle())
+                        {
+                            if (pExecutor->submit(pPreProcessor))
+                                ++changes;
+                        }
+
+                        if (pPreProcessor->completed()) // Advance machine status only if when (and if) the pre processing task is completed
+                        {
+                            nState = (pPreProcessor->successful()) ? WAIT : IDLE;
+                            if (nState == WAIT)
+                                update_pre_processing_info();
+
+                            pPreProcessor->reset();
+                            ++changes;
+                        }
+
+                    } while (changes > 0);
 
                     for (size_t ch = 0; ch < nChannels; ++ch)
                         dsp::fill_zero(vChannels[ch].vBuffer, to_do);
@@ -850,14 +862,25 @@ namespace lsp
 
                 case CONVOLVING:
                 {
-                    if (pConvolver->idle())
-                        pExecutor->submit(pConvolver);
-                    else if (pConvolver->completed())
+                    size_t changes;
+
+                    do
                     {
-                        bIRMeasured = true;
-                        pConvolver->reset();
-                        nState = POSTPROCESSING;
-                    }
+                        changes = 0;
+                        if (pConvolver->idle())
+                        {
+                            if (pExecutor->submit(pConvolver))
+                                ++changes;
+                        }
+
+                        if (pConvolver->completed())
+                        {
+                            bIRMeasured = true;
+                            pConvolver->reset();
+                            nState = POSTPROCESSING;
+                            ++changes;
+                        }
+                    } while (changes > 0);
 
                     for (size_t ch = 0; ch < nChannels; ++ch)
                         dsp::fill_zero(vChannels[ch].vBuffer, to_do);
@@ -866,24 +889,32 @@ namespace lsp
 
                 case POSTPROCESSING:
                 {
-                    if (pPostProcessor->idle())
+                    size_t changes;
+                    do
                     {
-                        ssize_t nIROffset = dspu::millis_to_samples(nSampleRate, pIROffset->value());
-                        pPostProcessor->set_ir_offset(nIROffset);
-                        pSaver->set_ir_offset(nIROffset); // We set it here also for the saver, so that it matches the postprocessing value.
-                        pPostProcessor->set_rt_algo(get_rt_algorithm(pRTAlgoSelector->value()));
-                        pExecutor->submit(pPostProcessor);
-                    }
-                    else if (pPostProcessor->completed())
-                    {
-                        // We should loop until the output mesh is committed to UI
-                        if (update_post_processing_info())
+                        changes     = 0;
+                        if (pPostProcessor->idle())
                         {
-                            bIRMeasured = true;
-                            nState      = IDLE;
-                            pPostProcessor->reset();
+                            const ssize_t nIROffset = dspu::millis_to_samples(nSampleRate, pIROffset->value());
+                            pPostProcessor->set_ir_offset(nIROffset);
+                            pSaver->set_ir_offset(nIROffset); // We set it here also for the saver, so that it matches the postprocessing value.
+                            pPostProcessor->set_rt_algo(get_rt_algorithm(pRTAlgoSelector->value()));
+                            if (pExecutor->submit(pPostProcessor))
+                                ++changes;
                         }
-                    }
+
+                        if (pPostProcessor->completed())
+                        {
+                            // We should loop until the output mesh is committed to UI
+                            if (update_post_processing_info())
+                            {
+                                bIRMeasured = true;
+                                nState      = IDLE;
+                                pPostProcessor->reset();
+                                ++changes;
+                            }
+                        }
+                    } while (changes > 0);
 
                     for (size_t ch = 0; ch < nChannels; ++ch)
                         dsp::fill_zero(vChannels[ch].vBuffer, to_do);
@@ -892,20 +923,30 @@ namespace lsp
 
                 case SAVING:
                 {
-                    if (pSaver->idle())
-                    {
-                        sSaveData.enSaveStatus = STATUS_LOADING;
-                        sSaveData.fSavePercent = 0.0f;
-                        update_saving_info();
+                    size_t changes;
 
-                        pExecutor->submit(pSaver);
-                    }
-                    else if (pSaver->completed())
+                    do
                     {
-                        update_saving_info();
-                        nState      = IDLE;
-                        pSaver->reset();
-                    }
+                        changes     = 0;
+
+                        if (pSaver->idle())
+                        {
+                            sSaveData.enSaveStatus = STATUS_LOADING;
+                            sSaveData.fSavePercent = 0.0f;
+                            update_saving_info();
+
+                            if (pExecutor->submit(pSaver))
+                                ++changes;
+                        }
+
+                        if (pSaver->completed())
+                        {
+                            update_saving_info();
+                            nState      = IDLE;
+                            pSaver->reset();
+                            ++changes;
+                        }
+                    } while (changes > 0);
 
                     for (size_t ch = 0; ch < nChannels; ++ch)
                         dsp::fill_zero(vChannels[ch].vBuffer, to_do);
